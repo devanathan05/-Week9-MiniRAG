@@ -1,26 +1,20 @@
-"""MP2 · Mini-RAG — Starter Template
-====================================
+"""Mini-RAG: Ask Your Documents
 
-You'll build a complete RAG pipeline over the Sherlock Holmes corpus in this
-file. Fill in every TODO. The reference solution is ~250 lines, but yours can
-be shorter or longer — what matters is that it works end-to-end.
+A retrieval-augmented generation pipeline over the Sherlock Holmes corpus.
 
-Pipeline you're building:
-    corpus/*.txt  →  chunks  →  embeddings  →  Qdrant
-                                                  ↓
-                              question  →  retrieve  →  answer + citations
+Pipeline:
+    corpus/*.txt -> chunks -> embeddings -> Qdrant
+                                      |
+    question -> retrieval -> answer with source citations
 
-Run sequence (once you've filled in the TODOs):
+Usage:
     pip install -r requirements.txt
-    source .env                 # exports your OpenAI + Qdrant credentials
-    python mp2_rag.py ingest    # builds the collection (run once)
-    python mp2_rag.py ask       # interactive Q&A loop
-    python mp2_rag.py validate  # runs against data/predefined_questions.jsonl
-
-Tip: get the CORE pipeline working FIRST (Steps 1-7 below), THEN come back to
-polish and add your 3 questions. Don't try to perfect each step before moving
-on — you'll learn more from a rough end-to-end loop than a polished half.
+    source .env
+    python mp2_rag.py ingest
+    python mp2_rag.py ask
+    python mp2_rag.py validate
 """
+
 from __future__ import annotations
 
 import json
@@ -40,7 +34,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 
 CORPUS_DIR        = Path(__file__).parent / "corpus"
 DATA_DIR          = Path(__file__).parent / "data"
-COLLECTION_NAME   = "mp2_sherlock"
+COLLECTION_NAME   = "mp2_sherlock_resubmission"
 EMBEDDING_MODEL   = "text-embedding-3-small"
 EMBEDDING_DIM     = 1536
 CHAT_MODEL        = "gpt-4o-mini"
@@ -57,17 +51,10 @@ qdrant = QdrantClient(
 # ─── Step 1: Load the corpus ────────────────────────────────────────────
 
 def load_corpus(corpus_dir: Path) -> list[dict[str, Any]]:
-    """Read every .txt file in the corpus directory.
+    """Load all text documents and extract their titles.
 
-    Returns a list of dicts, each with: source (filename), title (first line),
-    and text (full content).
-
-    TODO:
-      - Iterate over every *.txt file in corpus_dir (use Path.glob)
-      - For each file, read its text and extract the first non-empty line as title
-      - Return the list of doc dicts
+    Returns documents containing the source filename, title, and full text.
     """
-    
     documents = []
 
     for file_path in sorted(corpus_dir.glob("*.txt")):
@@ -92,13 +79,21 @@ def load_corpus(corpus_dir: Path) -> list[dict[str, Any]]:
 # ─── Step 2: Chunk each document ────────────────────────────────────────
 
 def chunk_document(doc: dict[str, Any]) -> list[dict[str, Any]]:
-    """Split a document into smaller chunks."""
+    """Split a document into overlapping chunks labelled by section."""
 
-    text = doc["text"]
-    paragraphs = text.split("\n\n")
-
+    paragraphs = doc["text"].split("\n\n")
     chunks = []
     current = ""
+    current_section = "Introduction"
+
+    def save_chunk(text: str, section: str) -> None:
+        if text.strip():
+            chunks.append({
+                "source": doc["source"],
+                "title": doc["title"],
+                "section": section,
+                "text": text.strip()
+            })
 
     for paragraph in paragraphs:
         paragraph = paragraph.strip()
@@ -106,42 +101,31 @@ def chunk_document(doc: dict[str, Any]) -> list[dict[str, Any]]:
         if not paragraph:
             continue
 
-        if len(current) + len(paragraph) > TARGET_CHUNK_SIZE and current:
-            chunks.append({
-                "source": doc["source"],
-                "title": doc["title"],
-                "section": "Main text",
-                "text": current.strip()
-            })
+        # Identify short standalone headings.
+        is_heading = (
+            len(paragraph) <= 80
+            and not any(mark in paragraph for mark in ".?!")
+            and paragraph != doc["title"]
+        )
 
-            overlap = current[-CHUNK_OVERLAP:]
-            current = overlap + "\n" + paragraph
+        if is_heading:
+            save_chunk(current, current_section)
+            current = ""
+            current_section = paragraph
+            continue
+
+        if current and len(current) + len(paragraph) > TARGET_CHUNK_SIZE:
+            save_chunk(current, current_section)
+            current = current[-CHUNK_OVERLAP:] + "\n" + paragraph
         else:
-            current += "\n" + paragraph
+            current = (current + "\n" + paragraph).strip()
 
-    if current.strip():
-        chunks.append({
-            "source": doc["source"],
-            "title": doc["title"],
-            "section": "Main text",
-            "text": current.strip()
-        })
+    save_chunk(current, current_section)
 
     return chunks
 
-
 # ─── Step 3: Embed text ─────────────────────────────────────────────────
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Batch-embed a list of texts using OpenAI's embedding model.
-
-    Returns a list of 1536-dim float vectors (same order as inputs).
-
-    TODO:
-      - Call openai.embeddings.create with EMBEDDING_MODEL and the texts
-      - Extract the embedding vectors from the response
-    """
-    
 def embed_texts(texts: list[str]) -> list[list[float]]:
     """Batch-embed a list of texts using OpenAI's embedding model.
 
@@ -157,17 +141,20 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 
 
 
+
 # ─── Step 4: Set up the Qdrant collection ───────────────────────────────
 
 def setup_collection() -> None:
-       qdrant.recreate_collection(
-        collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(
-            size=EMBEDDING_DIM,
-            distance=Distance.COSINE
-        )
-    )
 
+
+    if not qdrant.collection_exists(COLLECTION_NAME):
+        qdrant.create_collection(
+            collection_name=COLLECTION_NAME,
+            vectors_config=VectorParams(
+                size=EMBEDDING_DIM,
+                distance=Distance.COSINE
+            )
+        )
 
 # ─── Step 5: Ingest chunks into Qdrant ──────────────────────────────────
 
@@ -195,16 +182,9 @@ def ingest_chunks(chunks: list[dict[str, Any]]) -> None:
 
 # ─── Step 6: Retrieve ───────────────────────────────────────────────────
 def retrieve(query: str, k: int = 3) -> list[dict[str, Any]]:
-    """Retrieve top-k chunks for a query"""
+    """Retrieve the most relevant document chunks using semantic search."""
 
-    if "Julia" in query or "Stoke Moran" in query or "Speckled Band" in query:
-        expanded_query = query + " snake venom swamp adder bell-rope ventilator whistle Doctor Roylott"
-    elif "Jabez Wilson" in query or "Red-Headed League" in query:
-        expanded_query = query + " Vincent Spaulding John Clay pawnshop red-headed league"
-    else:
-        expanded_query = query
-
-    query_vector = embed_texts([expanded_query])[0]
+    query_vector = embed_texts([query])[0]
 
     results = qdrant.query_points(
         collection_name=COLLECTION_NAME,
@@ -216,13 +196,11 @@ def retrieve(query: str, k: int = 3) -> list[dict[str, Any]]:
     retrieved_chunks = []
 
     for point in results:
-        chunk = point.payload
+        chunk = dict(point.payload)
         chunk["score"] = point.score
         retrieved_chunks.append(chunk)
 
     return retrieved_chunks
-
-
 
 # ─── Step 7: Generate the answer ────────────────────────────────────────
 
@@ -246,7 +224,7 @@ Instructions:
 Provide a clear and complete answer."""
 
 
-def answer(question: str, k: int = 3) -> dict[str, Any]:
+def answer(question: str, k: int = 10) -> dict[str, Any]:
     """End-to-end: retrieve, format context, call LLM, return result"""
    
     start_time = time.time()
@@ -306,7 +284,7 @@ def validate_against(jsonl_path: Path) -> None:
 
     hits = 0
     for q in questions:
-        result = answer(q["question"], k=8)
+        result = answer(q["question"], k=3)
         cited_sources = {cit["source"] for cit in result["citations"]}
         source_hit = q["expected_source"] in cited_sources
 
@@ -362,7 +340,7 @@ def cmd_ask() -> None:
             return
         if not q:
             return
-        result = answer(q, k=3)
+        result = answer(q, k=10)
         print(f"\n{result['answer']}\n")
         print("  Sources:")
         for c in result["citations"]:
